@@ -1,0 +1,11 @@
+{
+  "name": "Car Trip Tracker",
+  "short_name": "Trip Tracker",
+  "description": "Log car trips, estimate CNG expenses and calculate per-trip averages.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f7f9",
+  "theme_color": "#102b3f"
+}

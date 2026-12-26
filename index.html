@@ -50,7 +50,7 @@
           <input id="gpsPurpose" placeholder="Purpose (e.g. Office visit)" aria-label="Trip purpose"><select id="gpsCategory" aria-label="Trip category"><option value="Company">Company</option><option value="Personal">Personal</option><option value="Other">Other</option></select>
         </div>
         <div class="gps-buttons"><button class="btn btn-primary" id="gpsStart">▶ Start GPS</button><button class="btn btn-light hidden" id="gpsResume">Resume GPS</button><button class="btn btn-light" id="gpsStop" disabled>■ Stop & save</button></div>
-        <p class="notice"><strong>GPS note:</strong> Keep this page open during the drive. Phone browsers may pause GPS when the screen locks or the app goes into the background. Location permission is required.</p>
+        <p class="notice"><strong>GPS note:</strong> While a trip is recording, this app automatically asks Android to keep the screen awake. Keep this page in the foreground during the drive. Switching apps or locking the phone can still pause GPS. Location permission is required.</p>
         <div id="gpsMessage" class="notice" role="status"></div>
       </div>
       <div class="panel">
@@ -133,6 +133,7 @@
   let data = loadData();
   let watchId = null;
   let tickHandle = null;
+  let screenWakeLock = null;
   let toastHandle = null;
   let editingTripId = null;
 
@@ -265,7 +266,24 @@
     $('gpsStart').classList.add('hidden');$('gpsResume').classList.toggle('hidden',!!a.tracking);$('gpsStop').disabled=false;
   }
   function startTimer(){clearInterval(tickHandle);tickHandle=setInterval(updateGpsDisplay,1000);}
-  function stopWatcher(){if(watchId!==null&&navigator.geolocation){navigator.geolocation.clearWatch(watchId);}watchId=null;clearInterval(tickHandle);tickHandle=null;}
+  async function keepScreenAwake(){
+    if(!('wakeLock' in navigator) || document.visibilityState!=='visible')return;
+    try{
+      if(screenWakeLock && !screenWakeLock.released)return;
+      screenWakeLock=await navigator.wakeLock.request('screen');
+      screenWakeLock.addEventListener('release',()=>{screenWakeLock=null;});
+    }catch(error){
+      // GPS can still work, but Android's normal screen timeout will apply.
+      gpsMessage('GPS is recording, but the browser could not keep the screen awake. Increase Android Screen timeout and keep this page open.');
+    }
+  }
+  async function releaseScreenWakeLock(){
+    if(screenWakeLock){const lock=screenWakeLock;screenWakeLock=null;try{await lock.release();}catch(error){}}
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='visible' && data.active && data.active.tracking)keepScreenAwake();
+  });
+  function stopWatcher(){if(watchId!==null&&navigator.geolocation){navigator.geolocation.clearWatch(watchId);}watchId=null;clearInterval(tickHandle);tickHandle=null;releaseScreenWakeLock();}
   function onPosition(pos){
     if(!data.active)return;
     const p=pos.coords;
@@ -294,7 +312,7 @@
     const begin=()=>{
       try{
         watchId=navigator.geolocation.watchPosition(onPosition,onGpsError,{enableHighAccuracy:true,maximumAge:3000,timeout:20000});
-        data.active.tracking=true;data.active.resumedAt=Date.now();persist();startTimer();updateGpsDisplay();gpsMessage('Waiting for a GPS fix. Keep this page open while driving.');
+        data.active.tracking=true;data.active.resumedAt=Date.now();persist();startTimer();updateGpsDisplay();keepScreenAwake();gpsMessage('Waiting for a GPS fix. Screen-awake request sent. Keep this page open while driving.');
       }catch(e){gpsMessage('Could not start GPS: '+e.message);}
     };
     if(resume && data.active){

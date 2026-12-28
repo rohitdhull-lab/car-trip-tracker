@@ -52,6 +52,7 @@
         <div class="gps-buttons"><button class="btn btn-primary" id="gpsStart">▶ Start GPS</button><button class="btn btn-light hidden" id="gpsResume">Resume GPS</button><button class="btn btn-light" id="gpsStop" disabled>■ Stop & save</button></div>
         <p class="notice"><strong>GPS note:</strong> While a trip is recording, this app automatically asks Android to keep the screen awake. Keep this page in the foreground during the drive. Switching apps or locking the phone can still pause GPS. Location permission is required.</p>
         <div id="gpsMessage" class="notice" role="status"></div>
+        <div id="gpsDiagnostics" class="notice" style="margin-top:6px;padding-top:7px;border-top:1px solid rgba(255,255,255,.16)" aria-live="polite">GPS fixes: 0 · accepted: 0 · weak: 0 · errors: 0 · accuracy: —</div>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>Recent trips</h3><button class="btn btn-outline" id="viewAllTrips">View all</button></div>
@@ -256,14 +257,20 @@
   function localDateFromMs(ms){const d=new Date(ms);const local=new Date(d.getTime()-d.getTimezoneOffset()*60000);return local.toISOString().slice(0,10);}
   function haversine(a,b){const R=6371000,rad=x=>x*Math.PI/180;const dLat=rad(b.latitude-a.latitude),dLon=rad(b.longitude-a.longitude);const x=Math.sin(dLat/2)**2+Math.cos(rad(a.latitude))*Math.cos(rad(b.latitude))*Math.sin(dLon/2)**2;return 2*R*Math.asin(Math.sqrt(x));}
   function gpsMessage(message){$('gpsMessage').textContent=message||'';}
+  function renderGpsDiagnostics(a){
+    if(!a){$('gpsDiagnostics').textContent='GPS diagnostics will appear when a trip starts.';return;}
+    const acc=a.lastAccuracy===null||a.lastAccuracy===undefined?'—':`${Math.round(Number(a.lastAccuracy))} m`;
+    $('gpsDiagnostics').textContent=`GPS fixes: ${a.gpsUpdates||0} · accepted: ${a.acceptedFixes||0} · weak: ${a.rejectedFixes||0} · errors: ${a.gpsErrors||0} · accuracy: ${acc}`;
+  }
   function updateGpsDisplay(){
     const a=data.active;
-    if(!a){$('gpsDot').classList.remove('live');$('gpsState').textContent='Not tracking';$('liveDistance').textContent='0.00 km';$('liveDuration').textContent='00:00:00';$('gpsStart').classList.remove('hidden');$('gpsResume').classList.add('hidden');$('gpsStop').disabled=true;return;}
+    if(!a){$('gpsDot').classList.remove('live');$('gpsState').textContent='Not tracking';$('liveDistance').textContent='0.00 km';$('liveDuration').textContent='00:00:00';$('gpsStart').classList.remove('hidden');$('gpsResume').classList.add('hidden');$('gpsStop').disabled=true;renderGpsDiagnostics(null);return;}
     $('liveDistance').textContent=number((a.distanceMeters||0)/1000)+' km';
     $('liveDuration').textContent=hhmmss(Date.now()-a.startAt);
     $('gpsDot').classList.toggle('live',!!a.tracking);
     $('gpsState').textContent=a.tracking?'GPS recording':'Paused · resume GPS';
     $('gpsStart').classList.add('hidden');$('gpsResume').classList.toggle('hidden',!!a.tracking);$('gpsStop').disabled=false;
+    renderGpsDiagnostics(a);
   }
   function startTimer(){clearInterval(tickHandle);tickHandle=setInterval(updateGpsDisplay,1000);}
   async function keepScreenAwake(){
@@ -284,48 +291,111 @@
     if(document.visibilityState==='visible' && data.active && data.active.tracking)keepScreenAwake();
   });
   function stopWatcher(){if(watchId!==null&&navigator.geolocation){navigator.geolocation.clearWatch(watchId);}watchId=null;clearInterval(tickHandle);tickHandle=null;releaseScreenWakeLock();}
+  const MAX_GPS_ACCURACY_METRES=80;
+  const MAX_REASONABLE_SPEED_MPS=60; // 216 km/h; reject obvious GPS jumps, not ordinary road travel.
   function onPosition(pos){
     if(!data.active)return;
     const p=pos.coords;
     if(!Number.isFinite(p.latitude)||!Number.isFinite(p.longitude))return;
-    if(p.accuracy && p.accuracy>80){gpsMessage('GPS accuracy is weak. Waiting for a more accurate location.');return;}
-    const point={latitude:p.latitude,longitude:p.longitude,accuracy:p.accuracy||0,timestamp:pos.timestamp||Date.now()};
     const a=data.active;
-    if(a.lastPoint){
+    const accuracy=Number.isFinite(p.accuracy)?p.accuracy:Infinity;
+    a.gpsUpdates=(a.gpsUpdates||0)+1;
+    a.lastAccuracy=Number.isFinite(accuracy)?accuracy:null;
+    a.lastGpsAt=Date.now();
+    if(accuracy>MAX_GPS_ACCURACY_METRES){
+      a.rejectedFixes=(a.rejectedFixes||0)+1;
+      persist();updateGpsDisplay();
+      gpsMessage(Number.isFinite(accuracy)?`GPS fix received, but accuracy is ±${Math.round(accuracy)} m. Waiting for a stronger fix (80 m or better).`:'GPS position received without an accuracy value. Waiting for a usable fix.');
+      return;
+    }
+    const point={latitude:p.latitude,longitude:p.longitude,accuracy,timestamp:pos.timestamp||Date.now()};
+    a.acceptedFixes=(a.acceptedFixes||0)+1;
+    if(!a.lastPoint){
+      a.lastPoint=point;
+      gpsMessage('Good GPS fix received. Distance tracking has started.');
+    }else{
       const delta=haversine(a.lastPoint,point);
-      const elapsed=Math.max(1,(point.timestamp-a.lastPoint.timestamp)/1000);
-      // Ignore stationary GPS drift and implausible jumps.
-      if(delta>=4 && delta/elapsed<55){a.distanceMeters=(a.distanceMeters||0)+delta; a.lastPoint=point;}
-      else if(delta<4){a.lastPoint=point;}
-    } else { a.lastPoint=point; a.startPoint=point; }
-    a.tracking=true; a.lastGpsAt=Date.now();
-    persist();updateGpsDisplay();gpsMessage('GPS location is being recorded.');
+      const elapsed=Math.max(0.5,(point.timestamp-a.lastPoint.timestamp)/1000);
+      const speed=delta/elapsed;
+      if(delta>=4 && speed<=MAX_REASONABLE_SPEED_MPS){
+        a.distanceMeters=(a.distanceMeters||0)+delta;
+        a.lastPoint=point;
+        gpsMessage('GPS location is being recorded.');
+      }else if(delta<4){
+        // Move the anchor forward to prevent small location drift accumulating.
+        a.lastPoint=point;
+        gpsMessage('GPS fix is good. Recording movement…');
+      }else{
+        // Re-anchor after an implausible jump so one bad coordinate cannot poison later fixes.
+        a.rejectedJumps=(a.rejectedJumps||0)+1;
+        a.lastPoint=point;
+        gpsMessage('An implausible GPS jump was ignored. Tracking has continued from the latest fix.');
+      }
+    }
+    a.tracking=true;
+    persist();updateGpsDisplay();
   }
   function onGpsError(err){
-    const messages={1:'Location permission was denied. Allow location access in your browser settings.',2:'Your location is currently unavailable. Check GPS/location services and try again.',3:'GPS request timed out. Move to an open area and resume tracking.'};
-    gpsMessage(messages[err.code]||'Unable to read GPS location.');
-    if(data.active){data.active.tracking=false;persist();updateGpsDisplay();}
-    stopWatcher();
+    const messages={
+      0:'Temporary GPS error. The app will keep watching for another position.',
+      1:'Location permission was denied. Allow precise location for Chrome, then tap Resume GPS.',
+      2:'Location is temporarily unavailable. Keep the trip open; GPS tracking will retry.',
+      3:'GPS request timed out. The app will keep watching and retry for another fix.'
+    };
+    if(!data.active){gpsMessage(messages[err.code]||'Unable to read GPS location.');return;}
+    const a=data.active;
+    a.gpsErrors=(a.gpsErrors||0)+1;
+    a.lastGpsError=messages[err.code]||'Unknown GPS error.';
+    if(err.code===1){
+      // Permission denial is not transient. Pause and release resources until permission is fixed.
+      a.tracking=false;persist();updateGpsDisplay();gpsMessage(a.lastGpsError);stopWatcher();return;
+    }
+    // Do not clearWatch for temporary POSITION_UNAVAILABLE or TIMEOUT errors.
+    // Geolocation may provide another success callback after the next fix becomes available.
+    a.tracking=true;persist();updateGpsDisplay();gpsMessage(`${a.lastGpsError} (temporary error ${a.gpsErrors}; watcher remains active).`);
   }
   function startGps(resume=false){
     if(!navigator.geolocation){gpsMessage('This browser does not support GPS location.');return;}
     const begin=()=>{
       try{
-        watchId=navigator.geolocation.watchPosition(onPosition,onGpsError,{enableHighAccuracy:true,maximumAge:3000,timeout:20000});
-        data.active.tracking=true;data.active.resumedAt=Date.now();persist();startTimer();updateGpsDisplay();keepScreenAwake();gpsMessage('Waiting for a GPS fix. Screen-awake request sent. Keep this page open while driving.');
+        watchId=navigator.geolocation.watchPosition(onPosition,onGpsError,{enableHighAccuracy:true,maximumAge:0,timeout:60000});
+        data.active.tracking=true;data.active.resumedAt=Date.now();persist();startTimer();updateGpsDisplay();keepScreenAwake();gpsMessage('GPS watcher started. Waiting for accurate location updates; temporary GPS errors will be retried.');
       }catch(e){gpsMessage('Could not start GPS: '+e.message);}
     };
     if(resume && data.active){
-      navigator.geolocation.getCurrentPosition(pos=>{const p=pos.coords;data.active.lastPoint={latitude:p.latitude,longitude:p.longitude,accuracy:p.accuracy||0,timestamp:pos.timestamp||Date.now()};data.active.tracking=true;persist();begin();},onGpsError,{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+      navigator.geolocation.getCurrentPosition(pos=>{
+        const p=pos.coords, accuracy=Number.isFinite(p.accuracy)?p.accuracy:Infinity;
+        data.active.gpsUpdates=(data.active.gpsUpdates||0)+1;
+        data.active.lastAccuracy=Number.isFinite(accuracy)?accuracy:null;
+        data.active.lastGpsAt=Date.now();
+        if(accuracy<=MAX_GPS_ACCURACY_METRES){
+          data.active.lastPoint={latitude:p.latitude,longitude:p.longitude,accuracy,timestamp:pos.timestamp||Date.now()};
+          data.active.acceptedFixes=(data.active.acceptedFixes||0)+1;
+        }else{
+          data.active.rejectedFixes=(data.active.rejectedFixes||0)+1;
+          data.active.lastPoint=null;
+        }
+        data.active.tracking=true;persist();begin();
+      },onGpsError,{enableHighAccuracy:true,maximumAge:0,timeout:30000});
       return;
     }
     if(data.active){toast('A trip is already active.');return;}
-    gpsMessage('Requesting location permission…');
+    gpsMessage('Requesting a high-accuracy location fix…');
     navigator.geolocation.getCurrentPosition(pos=>{
-      const p=pos.coords;
-      data.active={startAt:Date.now(),distanceMeters:0,lastPoint:{latitude:p.latitude,longitude:p.longitude,accuracy:p.accuracy||0,timestamp:pos.timestamp||Date.now()},startPoint:{latitude:p.latitude,longitude:p.longitude},tracking:true};
+      const p=pos.coords, accuracy=Number.isFinite(p.accuracy)?p.accuracy:Infinity;
+      const initialPoint={latitude:p.latitude,longitude:p.longitude,accuracy:Number.isFinite(accuracy)?accuracy:0,timestamp:pos.timestamp||Date.now()};
+      data.active={
+        startAt:Date.now(),distanceMeters:0,
+        lastPoint:accuracy<=MAX_GPS_ACCURACY_METRES?initialPoint:null,
+        startPoint:initialPoint,tracking:true,
+        gpsUpdates:1,acceptedFixes:accuracy<=MAX_GPS_ACCURACY_METRES?1:0,
+        rejectedFixes:accuracy>MAX_GPS_ACCURACY_METRES?1:0,
+        gpsErrors:0,rejectedJumps:0,
+        lastAccuracy:Number.isFinite(accuracy)?accuracy:null,lastGpsAt:Date.now()
+      };
       persist();begin();
-    },onGpsError,{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+      if(accuracy>MAX_GPS_ACCURACY_METRES){gpsMessage(`Initial GPS accuracy is ${Math.round(accuracy)} m. The trip has started, but distance will begin after a stronger fix.`);}
+    },onGpsError,{enableHighAccuracy:true,maximumAge:0,timeout:30000});
   }
   $('gpsStart').addEventListener('click',()=>startGps(false));
   $('gpsResume').addEventListener('click',()=>startGps(true));
@@ -335,9 +405,9 @@
     stopWatcher();
     const endAt=Date.now();
     const distance=(a.distanceMeters||0)/1000;
-    if(distance<0.02 && !confirm('GPS has recorded less than 20 metres. Save this trip anyway?')){a.tracking=false;persist();updateGpsDisplay();return;}
+    if(distance<0.02 && !confirm(`GPS has recorded less than 20 metres. GPS fixes: ${a.gpsUpdates||0}; accepted: ${a.acceptedFixes||0}; weak fixes: ${a.rejectedFixes||0}; errors: ${a.gpsErrors||0}. Save this trip anyway?`)){a.tracking=false;persist();updateGpsDisplay();return;}
     const fuelCost=estimateFuelCost(distance,null,null);
-    const trip={id:makeId(),date:localDateFromMs(a.startAt),from:$('gpsFrom').value.trim(),to:$('gpsTo').value.trim(),purpose:$('gpsPurpose').value.trim(),category:$('gpsCategory').value, distance,durationMinutes:(endAt-a.startAt)/60000,odoStart:null,odoEnd:null,fuelKg:null,fuelCost,toll:0,parking:0,other:0,source:'GPS',notes:'GPS distance recorded while the page was active.',createdAt:new Date().toISOString()};
+    const trip={id:makeId(),date:localDateFromMs(a.startAt),from:$('gpsFrom').value.trim(),to:$('gpsTo').value.trim(),purpose:$('gpsPurpose').value.trim(),category:$('gpsCategory').value, distance,durationMinutes:(endAt-a.startAt)/60000,odoStart:null,odoEnd:null,fuelKg:null,fuelCost,toll:0,parking:0,other:0,source:'GPS',notes:`GPS trip. Fixes ${a.gpsUpdates||0}; accepted ${a.acceptedFixes||0}; weak ${a.rejectedFixes||0}; errors ${a.gpsErrors||0}; ignored jumps ${a.rejectedJumps||0}; last accuracy ${a.lastAccuracy===null||a.lastAccuracy===undefined?'n/a':Math.round(a.lastAccuracy)+' m'}.`,createdAt:new Date().toISOString()};
     data.trips.push(trip);data.active=null;persist();$('gpsFrom').value='';$('gpsTo').value='';$('gpsPurpose').value='';$('gpsCategory').value='Company';gpsMessage('Trip saved. Add toll, parking or other expenses manually if required.');renderDashboard();toast('GPS trip saved.');
   }
   $('gpsStop').addEventListener('click',stopGps);

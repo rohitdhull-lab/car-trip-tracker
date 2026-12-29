@@ -260,7 +260,7 @@
   function renderGpsDiagnostics(a){
     if(!a){$('gpsDiagnostics').textContent='GPS diagnostics will appear when a trip starts.';return;}
     const acc=a.lastAccuracy===null||a.lastAccuracy===undefined?'—':`${Math.round(Number(a.lastAccuracy))} m`;
-    $('gpsDiagnostics').textContent=`GPS fixes: ${a.gpsUpdates||0} · accepted: ${a.acceptedFixes||0} · weak: ${a.rejectedFixes||0} · errors: ${a.gpsErrors||0} · accuracy: ${acc}`;
+    $('gpsDiagnostics').textContent=`GPS fixes: ${a.gpsUpdates||0} · accepted: ${a.acceptedFixes||0} · weak: ${a.rejectedFixes||0} · segments: ${a.distanceSegments||0} · small fixes: ${a.belowThresholdFixes||0} · slow drift: ${a.slowDriftFixes||0} · errors: ${a.gpsErrors||0} · accuracy: ${acc}`;
   }
   function updateGpsDisplay(){
     const a=data.active;
@@ -293,6 +293,12 @@
   function stopWatcher(){if(watchId!==null&&navigator.geolocation){navigator.geolocation.clearWatch(watchId);}watchId=null;clearInterval(tickHandle);tickHandle=null;releaseScreenWakeLock();}
   const MAX_GPS_ACCURACY_METRES=80;
   const MAX_REASONABLE_SPEED_MPS=60; // 216 km/h; reject obvious GPS jumps, not ordinary road travel.
+  const MIN_MOVEMENT_SPEED_MPS=0.35; // Ignore very slow apparent movement caused by stationary GPS drift.
+  function movementThresholdMetres(accuracy){
+    // Require displacement to exceed the reported uncertainty, but cap the threshold so
+    // normal walking and slow vehicle movement can still be accumulated.
+    return Math.max(4,Math.min(12,(Number.isFinite(accuracy)?accuracy:5)*1.2));
+  }
   function onPosition(pos){
     if(!data.active)return;
     const p=pos.coords;
@@ -314,22 +320,31 @@
       a.lastPoint=point;
       gpsMessage('Good GPS fix received. Distance tracking has started.');
     }else{
+      // IMPORTANT: keep the last counted point as the anchor while small fixes arrive.
+      // This lets sub-threshold movements accumulate instead of resetting the anchor
+      // on every callback (which previously lost slow walking and slow vehicle movement).
       const delta=haversine(a.lastPoint,point);
       const elapsed=Math.max(0.5,(point.timestamp-a.lastPoint.timestamp)/1000);
       const speed=delta/elapsed;
-      if(delta>=4 && speed<=MAX_REASONABLE_SPEED_MPS){
-        a.distanceMeters=(a.distanceMeters||0)+delta;
-        a.lastPoint=point;
-        gpsMessage('GPS location is being recorded.');
-      }else if(delta<4){
-        // Move the anchor forward to prevent small location drift accumulating.
-        a.lastPoint=point;
-        gpsMessage('GPS fix is good. Recording movement…');
-      }else{
-        // Re-anchor after an implausible jump so one bad coordinate cannot poison later fixes.
+      const threshold=movementThresholdMetres(Math.max(accuracy,Number(a.lastPoint.accuracy)||accuracy));
+      if(speed>MAX_REASONABLE_SPEED_MPS){
         a.rejectedJumps=(a.rejectedJumps||0)+1;
         a.lastPoint=point;
         gpsMessage('An implausible GPS jump was ignored. Tracking has continued from the latest fix.');
+      }else if(delta>=threshold && speed>=MIN_MOVEMENT_SPEED_MPS){
+        a.distanceMeters=(a.distanceMeters||0)+delta;
+        a.distanceSegments=(a.distanceSegments||0)+1;
+        a.lastPoint=point;
+        gpsMessage(`Movement recorded (${Math.round(delta)} m segment; ${Math.round(threshold)} m threshold).`);
+      }else if(delta>=threshold && speed<MIN_MOVEMENT_SPEED_MPS){
+        // Treat slow apparent drift as noise and reset the anchor to avoid a later drift build-up.
+        a.slowDriftFixes=(a.slowDriftFixes||0)+1;
+        a.lastPoint=point;
+        gpsMessage('GPS fix received; very slow apparent movement filtered as possible location drift.');
+      }else{
+        a.belowThresholdFixes=(a.belowThresholdFixes||0)+1;
+        // Deliberately do not move lastPoint here: displacement accumulates against it.
+        gpsMessage(`GPS fix good. Accumulating movement (${delta.toFixed(1)} m of ${Math.round(threshold)} m needed).`);
       }
     }
     a.tracking=true;
@@ -407,7 +422,7 @@
     const distance=(a.distanceMeters||0)/1000;
     if(distance<0.02 && !confirm(`GPS has recorded less than 20 metres. GPS fixes: ${a.gpsUpdates||0}; accepted: ${a.acceptedFixes||0}; weak fixes: ${a.rejectedFixes||0}; errors: ${a.gpsErrors||0}. Save this trip anyway?`)){a.tracking=false;persist();updateGpsDisplay();return;}
     const fuelCost=estimateFuelCost(distance,null,null);
-    const trip={id:makeId(),date:localDateFromMs(a.startAt),from:$('gpsFrom').value.trim(),to:$('gpsTo').value.trim(),purpose:$('gpsPurpose').value.trim(),category:$('gpsCategory').value, distance,durationMinutes:(endAt-a.startAt)/60000,odoStart:null,odoEnd:null,fuelKg:null,fuelCost,toll:0,parking:0,other:0,source:'GPS',notes:`GPS trip. Fixes ${a.gpsUpdates||0}; accepted ${a.acceptedFixes||0}; weak ${a.rejectedFixes||0}; errors ${a.gpsErrors||0}; ignored jumps ${a.rejectedJumps||0}; last accuracy ${a.lastAccuracy===null||a.lastAccuracy===undefined?'n/a':Math.round(a.lastAccuracy)+' m'}.`,createdAt:new Date().toISOString()};
+    const trip={id:makeId(),date:localDateFromMs(a.startAt),from:$('gpsFrom').value.trim(),to:$('gpsTo').value.trim(),purpose:$('gpsPurpose').value.trim(),category:$('gpsCategory').value, distance,durationMinutes:(endAt-a.startAt)/60000,odoStart:null,odoEnd:null,fuelKg:null,fuelCost,toll:0,parking:0,other:0,source:'GPS',notes:`GPS trip. Fixes ${a.gpsUpdates||0}; accepted ${a.acceptedFixes||0}; weak ${a.rejectedFixes||0}; segments ${a.distanceSegments||0}; small fixes ${a.belowThresholdFixes||0}; slow drift ${a.slowDriftFixes||0}; errors ${a.gpsErrors||0}; ignored jumps ${a.rejectedJumps||0}; last accuracy ${a.lastAccuracy===null||a.lastAccuracy===undefined?'n/a':Math.round(a.lastAccuracy)+' m'}.`,createdAt:new Date().toISOString()};
     data.trips.push(trip);data.active=null;persist();$('gpsFrom').value='';$('gpsTo').value='';$('gpsPurpose').value='';$('gpsCategory').value='Company';gpsMessage('Trip saved. Add toll, parking or other expenses manually if required.');renderDashboard();toast('GPS trip saved.');
   }
   $('gpsStop').addEventListener('click',stopGps);
